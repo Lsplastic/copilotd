@@ -122,6 +122,7 @@ func inputMessages(in object) ([]object, error) {
 		return append(messages, object{"role": "user", "content": input}), nil
 	case []any:
 		var assistant object
+		pendingCalls := map[string]bool{}
 		// Adjacent assistant text and parallel tool calls belong to
 		// the same Chat message. A tool result starts the next message.
 		addAssistant := func() object {
@@ -162,9 +163,23 @@ func inputMessages(in object) ([]object, error) {
 					message := object{"role": role, "content": content}
 					messages = append(messages, message)
 					assistant = nil
+					clear(pendingCalls)
 					if role == "assistant" {
 						assistant = message
 					}
+				}
+			case "agent_message":
+				// Codex records inter-agent messages with optional provider-scoped
+				// encrypted_content parts. Replay visible text parts as a user
+				// message so cross-protocol switches retain the readable payload.
+				content, err := chatContentSkipEncrypted(item["content"])
+				if err != nil {
+					return nil, err
+				}
+				if content != nil {
+					messages = append(messages, object{"role": "user", "content": content})
+					assistant = nil
+					clear(pendingCalls)
 				}
 			case "function_call", "custom_tool_call":
 				id, name := str(item, "call_id"), str(item, "name")
@@ -185,15 +200,30 @@ func inputMessages(in object) ([]object, error) {
 				a := addAssistant()
 				calls, _ := a["tool_calls"].([]object)
 				a["tool_calls"] = append(calls, object{"id": id, "type": "function", "function": object{"name": wireName(str(item, "namespace"), name), "arguments": args}})
+				pendingCalls[id] = true
 			case "function_call_output", "custom_tool_call_output":
-				if str(item, "call_id") == "" {
+				callID := str(item, "call_id")
+				name := str(item, "name")
+				if callID == "" && name == "" {
 					return nil, errors.New("tool result requires call_id")
 				}
 				content, err := chatContent(item["output"])
 				if err != nil {
 					return nil, err
 				}
-				messages = append(messages, object{"role": "tool", "tool_call_id": item["call_id"], "content": content})
+				if callID == "" || !pendingCalls[callID] {
+					// Codex injects host-authored notifications (e.g. goal objectives,
+					// cross-thread delegations) without a call_id, and late async tool
+					// updates after a call's initial output. Chat Completions rejects
+					// role="tool" messages without an adjacent pending tool_call, so
+					// preserve their content as a user message.
+					messages = append(messages, object{"role": "user", "content": content})
+					assistant = nil
+					clear(pendingCalls)
+					continue
+				}
+				delete(pendingCalls, callID)
+				messages = append(messages, object{"role": "tool", "tool_call_id": callID, "content": content})
 				assistant = nil
 			case "reasoning":
 				// Responses encrypted_content is scoped to the originating
@@ -213,6 +243,14 @@ func inputMessages(in object) ([]object, error) {
 }
 
 func chatContent(value any) (any, error) {
+	return translateContent(value, false)
+}
+
+func chatContentSkipEncrypted(value any) (any, error) {
+	return translateContent(value, true)
+}
+
+func translateContent(value any, skipEncrypted bool) (any, error) {
 	if text, ok := value.(string); ok {
 		return text, nil
 	}
@@ -243,9 +281,17 @@ func chatContent(value any) (any, error) {
 				image["detail"] = detail
 			}
 			out = append(out, object{"type": "image_url", "image_url": image})
+		case "encrypted_content":
+			if skipEncrypted {
+				continue
+			}
+			return nil, fmt.Errorf("unsupported Responses content type %q", str(part, "type"))
 		default:
 			return nil, fmt.Errorf("unsupported Responses content type %q", str(part, "type"))
 		}
+	}
+	if skipEncrypted && len(out) == 0 {
+		return nil, nil
 	}
 	if len(out) == 1 && out[0]["type"] == "text" {
 		return out[0]["text"], nil

@@ -180,3 +180,59 @@ func TestChatPrivateStateIsNotReplayedToNativeResponses(t *testing.T) {
 		}
 	}
 }
+
+func TestModelSwitchReplaysSyntheticAndAsyncToolOutputsAndAgentMessages(t *testing.T) {
+	const input = `{
+		"model":"chat-model",
+		"input":[
+			{"type":"function_call_output","id":"fco_goal","namespace":"agent","name":"goal_objective","output":"keep building"},
+			{"type":"function_call_output","id":"fco_msg","namespace":"codex_tui","name":"send_message_to_thread","output":"<codex_delegation>hi</codex_delegation>"},
+			{"type":"agent_message","id":"amsg_1","author":"/root/reviewer","recipient":"/root","content":[{"type":"input_text","text":"Sender: /root/reviewer"},{"type":"encrypted_content","encrypted_content":"private-blob"}]},
+			{"type":"agent_message","id":"amsg_2","author":"/root/reviewer","recipient":"/root","content":[{"type":"encrypted_content","encrypted_content":"only-private"}]},
+			{"type":"custom_tool_call","call_id":"call_async","name":"exec","input":"sleep 5"},
+			{"type":"custom_tool_call_output","call_id":"call_async","output":"running"},
+			{"type":"custom_tool_call_output","call_id":"call_async","name":"exec","output":"finished"},
+			{"role":"user","content":"next?"}
+		]}`
+	_, wire, err := Translate([]byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, err := decodeObject(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := chat["messages"].([]any)
+	if len(messages) != 7 {
+		t.Fatalf("expected 7 messages, got %d: %s", len(messages), wire)
+	}
+	if messages[0].(object)["role"] != "user" || messages[0].(object)["content"] != "keep building" {
+		t.Fatalf("bad goal_objective translation: %#v", messages[0])
+	}
+	if messages[1].(object)["role"] != "user" || messages[1].(object)["content"] != "<codex_delegation>hi</codex_delegation>" {
+		t.Fatalf("bad send_message_to_thread translation: %#v", messages[1])
+	}
+	if messages[2].(object)["role"] != "user" || messages[2].(object)["content"] != "Sender: /root/reviewer" {
+		t.Fatalf("bad agent_message translation: %#v", messages[2])
+	}
+	if messages[3].(object)["role"] != "assistant" {
+		t.Fatalf("expected assistant tool call at index 3: %#v", messages[3])
+	}
+	if messages[4].(object)["role"] != "tool" || messages[4].(object)["tool_call_id"] != "call_async" || messages[4].(object)["content"] != "running" {
+		t.Fatalf("bad paired tool output at index 4: %#v", messages[4])
+	}
+	if messages[5].(object)["role"] != "user" || messages[5].(object)["content"] != "finished" {
+		t.Fatalf("bad late async tool output at index 5: %#v", messages[5])
+	}
+	if messages[6].(object)["role"] != "user" || messages[6].(object)["content"] != "next?" {
+		t.Fatalf("bad trailing user message at index 6: %#v", messages[6])
+	}
+	if bytes.Contains(wire, []byte("private-blob")) || bytes.Contains(wire, []byte("only-private")) {
+		t.Fatalf("encrypted_content leaked into Chat wire request: %s", wire)
+	}
+
+	// A genuinely malformed tool output with neither call_id nor name is still rejected.
+	if _, _, err := Translate([]byte(`{"model":"chat-model","input":[{"type":"function_call_output","output":"orphan"}]}`)); err == nil {
+		t.Fatal("expected missing call_id and name to fail")
+	}
+}
